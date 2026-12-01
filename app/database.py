@@ -1,35 +1,44 @@
-from sqlalchemy import create_engine
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
-from .config import settings
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import declarative_base
+from app.config import settings
+import logging
 
-# database_url = "postgresql://<username>:<password>@<ip-address/hostname>/<database_name>"
+logger = logging.getLogger(__name__)
 
-sqlalchemy_database_url = f"postgresql://{settings.database_username}:{settings.database_password}@{settings.database_hostname}:{settings.database_port}/{settings.database_name}"
-engine = create_engine(sqlalchemy_database_url)
+# Switch connection protocol to map directly to an asyncpg target driver endpoint
+DATABASE_URL = f"postgresql+asyncpg://{settings.database_username}:{settings.database_password}@{settings.database_hostname}:{settings.database_port}/{settings.database_name}"
 
-SessionLocal = sessionmaker( autocommit=False, autoflush=False, bind=engine)
+engine = create_async_engine(
+    DATABASE_URL,
+    echo=False,
+    pool_size=20,            # Maintain a clean, baseline connection reuse array
+    max_overflow=10,         # Bound overflow thresholds during user spikes
+    pool_timeout=30,         # Defensive session request allocation timeout boundary
+    pool_recycle=1800        # Automatically recycle sockets every 30 minutes
+)
+
+async_session_pool = async_sessionmaker(
+    bind=engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autocommit=False,
+    autoflush=False
+)
 
 Base = declarative_base()
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-# while True:
-
-#     try:
-#         conn = psycopg2.connect(host="localhost", database='fastapi', user='postgres', password='Rosalin@1975', cursor_factory=RealDictCursor)
-#         cursor = conn.cursor()
-#         print('Database Connection Successfull!')
-#         break
-#     except Exception as error:
-#         print("Database connection failed")
-#         print("Error: ", error)
-#         time.sleep(4)
-
-    
+async def get_db_session():
+    """
+    FastAPI dependency injection provider for scoped asynchronous database operations.
+    Guarantees absolute connection pool cleanup and transaction isolation.
+    """
+    async with async_session_pool() as session:
+        try:
+            yield session
+            await session.commit()  # Automatically persist changes on execution path success
+        except Exception as exc:
+            logger.error(f"Transaction failure detected. Initializing atomic rollback loop. Error: {str(exc)}")
+            await session.rollback()
+            raise
+        finally:
+            await session.close()   # Enforce absolute resource teardown to prevent connection leaks
