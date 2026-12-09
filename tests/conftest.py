@@ -1,122 +1,128 @@
 import pytest
-from alembic import command
-from app import schema
-from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import NullPool
+
+from app import models
+from app.config import settings
 from app.database import Base, get_db
 from app.main import app
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from app.config import settings
 from app.oauth2 import create_access_token
-from app import models
 
-sqlalchemy_database_url = f"postgresql://{settings.database_username}:{settings.database_password}@{settings.database_hostname}:{settings.database_port}/{settings.database_name}_test"
-engine = create_engine(sqlalchemy_database_url)
+TEST_DB_NAME = settings.test_database_name or f"{settings.database_name}_test"
+SQLALCHEMY_DATABASE_URL = (
+    f"postgresql+asyncpg://{settings.database_username}:{settings.database_password}"
+    f"@{settings.database_hostname}:{settings.database_port}/{TEST_DB_NAME}"
+)
 
-TestingSessionLocal = sessionmaker( autocommit=False, autoflush=False, bind=engine)
+test_engine = create_async_engine(SQLALCHEMY_DATABASE_URL, poolclass=NullPool)
+TestingSessionLocal = async_sessionmaker(
+    bind=test_engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autocommit=False,
+    autoflush=False,
+)
+
 
 @pytest.fixture
-def session():
-    Base.metadata.drop_all(bind = engine)
-    Base.metadata.create_all(bind = engine)
-    db = TestingSessionLocal()
-    try:
+async def session():
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with TestingSessionLocal() as db:
         yield db
-    finally:
-        db.close()
+
+    await test_engine.dispose()
+
 
 @pytest.fixture
-def client(session):
-    # Base.metadata.drop_all(bind = engine)
-    # Base.metadata.create_all(bind = engine)
-
-    def override_get_db():
-        try:
-            yield session
-        finally:
-            session.close()
+async def client(session):
+    async def override_get_db():
+        async with TestingSessionLocal() as db:
+            try:
+                yield db
+            except Exception:
+                await db.rollback()
+                raise
 
     app.dependency_overrides[get_db] = override_get_db
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+    app.dependency_overrides.clear()
 
-    yield TestClient(app)
-
-    # command.upgrade("head")
-    # yield TestClient(app)
-    # command.downgrade("base")
 
 @pytest.fixture
-def test_user2(client):
-    user_data = {"email" : "hello12@gmail.com",
-                 "password" : "password123"
-                }
-    res = client.post("/users/", json=user_data)
+async def test_user(client):
+    user_data = {"email": "user1@example.com", "password": "password123"}
+    res = await client.post("/users/", json=user_data)
     assert res.status_code == 201
     new_user = res.json()
     new_user["password"] = user_data["password"]
     return new_user
 
+
 @pytest.fixture
-def test_user(client):
-    user_data = {"email" : "hello123@gmail.com",
-                 "password" : "password123"
-                }
-    res = client.post("/users/", json=user_data)
+async def test_user2(client):
+    user_data = {"email": "user2@example.com", "password": "password123"}
+    res = await client.post("/users/", json=user_data)
     assert res.status_code == 201
     new_user = res.json()
     new_user["password"] = user_data["password"]
     return new_user
+
 
 @pytest.fixture
 def token(test_user):
-    return create_access_token({"user_id": test_user['id']})
+    return create_access_token({"user_id": test_user["id"]})
+
 
 @pytest.fixture
-def authorized_client(client, token):
-    client.headers = {
-        **client.headers,
-        "Authorization": f"Bearer {token}"
-    }
-    return client
+async def authorized_client(client, token):
+    transport = ASGITransport(app=app)
+    headers = {"Authorization": f"Bearer {token}"}
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers=headers,
+    ) as ac:
+        yield ac
+
 
 @pytest.fixture
-def test_posts(test_user, session, test_user2):
-    posts_data = [{
-        "title": "first title",
-        "content": "first content",
-        "owner_id": test_user["id"] 
-    },
-    {
-        "title": "2nd title",
-        "content": "2nd content",
-        "owner_id": test_user["id"]
-    },
-    {
-        "title": "3rd title",
-        "content": "3rd content",
-        "owner_id": test_user["id"]
-    },
-    {
-        "title": "4th title",
-        "content": "4th content",
-        "owner_id": test_user2["id"]
-    }]
-
-    def create_post_model(post):
-        return models.Post(**post)
-    
-    posts_map = map(create_post_model, posts_data)
-    posts = list(posts_map)
-
+async def test_posts(test_user, session, test_user2):
+    posts_data = [
+        {
+            "title": "first title",
+            "content": "first content",
+            "owner_id": test_user["id"],
+        },
+        {
+            "title": "2nd title",
+            "content": "2nd content",
+            "owner_id": test_user["id"],
+        },
+        {
+            "title": "3rd title",
+            "content": "3rd content",
+            "owner_id": test_user["id"],
+        },
+        {
+            "title": "4th title",
+            "content": "4th content",
+            "owner_id": test_user2["id"],
+        },
+    ]
+    posts = [models.Post(**post) for post in posts_data]
     session.add_all(posts)
+    await session.commit()
 
-    # session.add_all([
-    #     models.Post(title="first title", content="first content", owner_id= test_user["id"]),
-    #     models.Post(title= "2nd title", content= "2nd content", owner_id= test_user["id"]),
-    #     models.Post(title= "3rd title", content= "3rd content", owner_id= test_user["id"]),
-    # ])
-
-    session.commit()
-
-    posts = session.query(models.Post).all()
-
-    return posts
+    result = await session.execute(select(models.Post).order_by(models.Post.id))
+    return list(result.scalars().all())
